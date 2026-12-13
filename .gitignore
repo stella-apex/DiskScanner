@@ -1,0 +1,11 @@
+# Compiled binary (distributed via GitHub Releases)
+DiskScanner.exe
+*.pdb
+*.obj
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vs/
+.vscode/
+*.user
