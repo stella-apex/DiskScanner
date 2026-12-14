@@ -18,8 +18,8 @@ using Microsoft.VisualBasic.FileIO;
 [assembly: AssemblyProduct("DiskScanner")]
 [assembly: AssemblyCompany("stella-apex")]
 [assembly: AssemblyCopyright("Copyright (c) 2026 stella-apex")]
-[assembly: AssemblyVersion("1.0.3.0")]
-[assembly: AssemblyFileVersion("1.0.3.0")]
+[assembly: AssemblyVersion("1.1.0.0")]
+[assembly: AssemblyFileVersion("1.1.0.0")]
 
 namespace DiskScannerNative
 {
@@ -44,10 +44,61 @@ namespace DiskScannerNative
         public const uint FILE_SHARE_ALL = 0x07;
         public const uint OPEN_EXISTING = 3;
         public const uint FILE_FLAG_BACKUP_SEMANTICS = 0x02000000;
+        public const uint FILE_FLAG_SEQUENTIAL_SCAN = 0x08000000;
+        public const uint GENERIC_READ = 0x80000000;
         public const uint IOCTL_STORAGE_QUERY_PROPERTY = 0x002D1400;
+        public const uint FSCTL_GET_NTFS_VOLUME_DATA = 0x00090064;
         public const int STATUS_SUCCESS = 0;
         public const int STATUS_NO_MORE_FILES = unchecked((int)0x80000006);
         public static readonly IntPtr INVALID_HANDLE_VALUE = new IntPtr(-1);
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct NTFS_VOLUME_DATA_BUFFER
+        {
+            public long VolumeSerialNumber;
+            public long NumberSectors;
+            public long TotalClusters;
+            public long FreeClusters;
+            public long TotalReserved;
+            public uint BytesPerSector;
+            public uint BytesPerCluster;
+            public uint BytesPerFileRecordSegment;
+            public uint ClustersPerFileRecordSegment;
+            public long MftValidDataLength;
+            public long MftStartLcn;
+            public long Mft2StartLcn;
+            public long MftZoneStart;
+            public long MftZoneEnd;
+        }
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool DeviceIoControl(
+            IntPtr hDevice,
+            uint dwIoControlCode,
+            IntPtr lpInBuffer,
+            int nInBufferSize,
+            out NTFS_VOLUME_DATA_BUFFER lpOutBuffer,
+            int nOutBufferSize,
+            out int lpBytesReturned,
+            IntPtr lpOverlapped);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool SetFilePointerEx(
+            IntPtr hFile,
+            long liDistanceToMove,
+            out long lpNewFilePointer,
+            uint dwMoveMethod);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool ReadFile(
+            IntPtr hFile,
+            IntPtr lpBuffer,
+            uint nNumberOfBytesToRead,
+            out uint lpNumberOfBytesRead,
+            IntPtr lpOverlapped);
 
         [StructLayout(LayoutKind.Sequential)]
         public struct IO_STATUS_BLOCK
@@ -395,6 +446,520 @@ namespace DiskScannerNative
         public int Threads;
     }
 
+    internal static class NtfsMftScanner
+    {
+        private struct MftExtent
+        {
+            public long Lcn;
+            public long ClusterCount;
+        }
+
+        private struct MftEntry
+        {
+            public bool InUse;
+            public bool IsDir;
+            public bool IsReparse;
+            public int ParentFrn;
+            public string Name;
+            public byte NameSpace;
+            public long Size;
+            public long LastWriteUnixMs;
+        }
+
+        private static readonly long EpochTicks = new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc).Ticks;
+
+        public static unsafe ScanData TryScanVolume(
+            string normalizedRoot,
+            CancellationToken ct,
+            Action<ScanProgress> onProgress)
+        {
+            // Only for local NTFS drive roots (e.g. C:\, K:\) when running as Admin
+            if (normalizedRoot.Length != 3 || normalizedRoot[1] != ':' || normalizedRoot[2] != '\\')
+                return null;
+            if (!ScannerEngine.IsAdministrator())
+                return null;
+
+            string driveLetter = normalizedRoot.Substring(0, 1).ToUpperInvariant();
+            try
+            {
+                var di = new DriveInfo(driveLetter);
+                if (!di.IsReady || !string.Equals(di.DriveFormat, "NTFS", StringComparison.OrdinalIgnoreCase))
+                    return null;
+            }
+            catch { return null; }
+
+            string volPath = @"\\.\" + driveLetter + ":";
+            IntPtr hVol = NativeMethods.CreateFileW(
+                volPath,
+                NativeMethods.GENERIC_READ,
+                NativeMethods.FILE_SHARE_ALL,
+                IntPtr.Zero,
+                NativeMethods.OPEN_EXISTING,
+                NativeMethods.FILE_FLAG_SEQUENTIAL_SCAN,
+                IntPtr.Zero);
+            if (hVol == NativeMethods.INVALID_HANDLE_VALUE)
+                return null;
+
+            var sw = Stopwatch.StartNew();
+            IntPtr chunkBuf = IntPtr.Zero;
+            IntPtr rec0Buf = IntPtr.Zero;
+
+            try
+            {
+                NativeMethods.NTFS_VOLUME_DATA_BUFFER volData;
+                int bytesRet;
+                if (!NativeMethods.DeviceIoControl(
+                    hVol,
+                    NativeMethods.FSCTL_GET_NTFS_VOLUME_DATA,
+                    IntPtr.Zero, 0,
+                    out volData, Marshal.SizeOf(typeof(NativeMethods.NTFS_VOLUME_DATA_BUFFER)),
+                    out bytesRet, IntPtr.Zero))
+                {
+                    return null;
+                }
+
+                uint bytesPerSector = volData.BytesPerSector;
+                uint bytesPerCluster = volData.BytesPerCluster;
+                uint recSize = volData.BytesPerFileRecordSegment;
+                if (bytesPerSector == 0 || bytesPerCluster == 0 || recSize < 512 || (recSize % bytesPerSector) != 0)
+                    return null;
+
+                long totalRecordsLong = volData.MftValidDataLength / recSize;
+                if (totalRecordsLong <= 16 || totalRecordsLong > 30000000L)
+                    return null;
+                int totalRecords = (int)totalRecordsLong;
+
+                // Read Record 0 ($MFT) to get exact data runs (extents)
+                uint rec0ReadSize = Math.Max(bytesPerCluster, recSize);
+                rec0Buf = Marshal.AllocHGlobal((int)rec0ReadSize);
+                long rec0Offset = volData.MftStartLcn * bytesPerCluster;
+                long newPos;
+                uint bytesRead;
+                if (!NativeMethods.SetFilePointerEx(hVol, rec0Offset, out newPos, 0) ||
+                    !NativeMethods.ReadFile(hVol, rec0Buf, rec0ReadSize, out bytesRead, IntPtr.Zero) ||
+                    bytesRead < recSize)
+                {
+                    return null;
+                }
+
+                byte* r0 = (byte*)rec0Buf.ToPointer();
+                if (*(uint*)r0 != 0x454C4946u) return null; // "FILE"
+                if (!ApplyUsaFixup(r0, (int)recSize, (int)bytesPerSector)) return null;
+
+                var extents = ParseRecord0Extents(r0, (int)recSize);
+                if (extents == null || extents.Count == 0)
+                    return null;
+
+                var entries = new MftEntry[totalRecords];
+                var extDataSizes = new Dictionary<int, long>();
+
+                // Stream-read MFT extents in 4 MB aligned chunks
+                long chunkClusters = Math.Max(1L, (4L * 1024 * 1024) / bytesPerCluster);
+                int chunkBytes = (int)(chunkClusters * bytesPerCluster);
+                chunkBuf = Marshal.AllocHGlobal(chunkBytes);
+                byte* bufPtr = (byte*)chunkBuf.ToPointer();
+
+                int currentFrn = 0;
+                long scannedFiles = 0;
+                long scannedDirs = 0;
+                long scannedBytes = 0;
+                long lastProgressMs = 0;
+
+                for (int eIdx = 0; eIdx < extents.Count && currentFrn < totalRecords; eIdx++)
+                {
+                    var ext = extents[eIdx];
+                    long remClusters = ext.ClusterCount;
+                    long curLcn = ext.Lcn;
+
+                    while (remClusters > 0 && currentFrn < totalRecords)
+                    {
+                        ct.ThrowIfCancellationRequested();
+
+                        long toReadClusters = Math.Min(remClusters, chunkClusters);
+                        uint toReadBytes = (uint)(toReadClusters * bytesPerCluster);
+                        long byteOffset = curLcn * bytesPerCluster;
+
+                        if (!NativeMethods.SetFilePointerEx(hVol, byteOffset, out newPos, 0) ||
+                            !NativeMethods.ReadFile(hVol, chunkBuf, toReadBytes, out bytesRead, IntPtr.Zero) ||
+                            bytesRead == 0)
+                        {
+                            return null;
+                        }
+
+                        int recsInChunk = (int)(bytesRead / recSize);
+                        for (int r = 0; r < recsInChunk && currentFrn < totalRecords; r++, currentFrn++)
+                        {
+                            byte* rec = bufPtr + (r * (int)recSize);
+                            if (*(uint*)rec != 0x454C4946u) continue; // "FILE"
+
+                            ushort flags = *(ushort*)(rec + 22);
+                            if ((flags & 0x01) == 0) continue; // Not in use
+
+                            if (!ApplyUsaFixup(rec, (int)recSize, (int)bytesPerSector)) continue;
+
+                            ulong baseRef = *(ulong*)(rec + 32) & 0x0000FFFFFFFFFFFFUL;
+                            bool isDir = (flags & 0x02) != 0;
+
+                            if (baseRef != 0)
+                            {
+                                // Extension record: capture unnamed $DATA size if present
+                                long extSize = ExtractUnnamedDataSize(rec, (int)recSize);
+                                if (extSize > 0 && baseRef < (ulong)totalRecords)
+                                {
+                                    int bFrn = (int)baseRef;
+                                    long prev;
+                                    if (!extDataSizes.TryGetValue(bFrn, out prev) || extSize > prev)
+                                        extDataSizes[bFrn] = extSize;
+                                }
+                                continue;
+                            }
+
+                            ParseBaseRecord(rec, (int)recSize, isDir, ref entries[currentFrn]);
+                            if (entries[currentFrn].InUse)
+                            {
+                                if (isDir) scannedDirs++;
+                                else
+                                {
+                                    scannedFiles++;
+                                    scannedBytes += entries[currentFrn].Size;
+                                }
+                            }
+                        }
+
+                        curLcn += toReadClusters;
+                        remClusters -= toReadClusters;
+
+                        long nowMs = sw.ElapsedMilliseconds;
+                        if (onProgress != null && nowMs - lastProgressMs >= 80)
+                        {
+                            lastProgressMs = nowMs;
+                            onProgress(new ScanProgress
+                            {
+                                ElapsedMs = nowMs,
+                                ScannedFiles = scannedFiles,
+                                CompletedDirs = currentFrn,
+                                DiscoveredDirs = totalRecords,
+                                ScannedBytes = scannedBytes,
+                                EstimatedTotalBytes = 0, // Use exact MFT record % (currentFrn / totalRecords)
+                                ErrorCount = 0,
+                                CurrentPath = string.Format("NTFS $MFT 直読み中 ({0:N0} / {1:N0} レコード)", currentFrn, totalRecords),
+                                StorageKind = "NTFS MFT",
+                                Threads = 1
+                            });
+                        }
+                    }
+                }
+
+                // Merge extension record sizes
+                foreach (var kv in extDataSizes)
+                {
+                    if (entries[kv.Key].InUse && !entries[kv.Key].IsDir && kv.Value > entries[kv.Key].Size)
+                        entries[kv.Key].Size = kv.Value;
+                }
+
+                ct.ThrowIfCancellationRequested();
+
+                // Build parent -> children map from FRN 5 (NTFS root directory)
+                if (totalRecords <= 5 || !entries[5].InUse)
+                    return null;
+
+                var frnChildren = new Dictionary<int, List<int>>(Math.Max(1024, (int)scannedDirs));
+                for (int frn = 16; frn < totalRecords; frn++)
+                {
+                    if (!entries[frn].InUse || string.IsNullOrEmpty(entries[frn].Name)) continue;
+                    int pFrn = entries[frn].ParentFrn;
+                    if (pFrn < 0 || pFrn >= totalRecords || pFrn == frn) continue;
+                    if (!entries[pFrn].InUse || !entries[pFrn].IsDir) continue;
+                    List<int> list;
+                    if (!frnChildren.TryGetValue(pFrn, out list))
+                    {
+                        list = new List<int>(8);
+                        frnChildren[pFrn] = list;
+                    }
+                    list.Add(frn);
+                }
+
+                // BFS from FRN 5 to produce contiguous NodeRecord[] (parent Id < child Id guaranteed)
+                var nodesList = new List<NodeRecord>((int)Math.Min(int.MaxValue, scannedFiles + scannedDirs + 16));
+                nodesList.Add(new NodeRecord
+                {
+                    ParentId = -1,
+                    Name = normalizedRoot,
+                    Size = 0,
+                    FileCount = 0,
+                    DirCount = 0,
+                    LastWriteUnixMs = entries[5].LastWriteUnixMs,
+                    IsDir = true
+                });
+
+                var bfs = new Queue<KeyValuePair<int, int>>(); // (frn, nodeId)
+                bfs.Enqueue(new KeyValuePair<int, int>(5, 0));
+
+                while (bfs.Count > 0)
+                {
+                    var cur = bfs.Dequeue();
+                    List<int> chFrns;
+                    if (!frnChildren.TryGetValue(cur.Key, out chFrns)) continue;
+
+                    for (int i = 0; i < chFrns.Count; i++)
+                    {
+                        int cFrn = chFrns[i];
+                        var e = entries[cFrn];
+                        if (e.IsReparse) continue; // Skip junctions/symlinks to match normal scanner
+
+                        int newId = nodesList.Count;
+                        nodesList.Add(new NodeRecord
+                        {
+                            ParentId = cur.Value,
+                            Name = e.Name,
+                            Size = e.IsDir ? 0L : e.Size,
+                            FileCount = e.IsDir ? 0 : 1,
+                            DirCount = 0,
+                            LastWriteUnixMs = e.LastWriteUnixMs,
+                            IsDir = e.IsDir
+                        });
+
+                        if (e.IsDir)
+                            bfs.Enqueue(new KeyValuePair<int, int>(cFrn, newId));
+                    }
+                }
+
+                int count = nodesList.Count;
+                var arr = nodesList.ToArray();
+                var children = new List<int>[count];
+
+                for (int i = 1; i < count; i++)
+                {
+                    int p = arr[i].ParentId;
+                    if (children[p] == null) children[p] = new List<int>();
+                    children[p].Add(i);
+                }
+                for (int i = count - 1; i > 0; i--)
+                {
+                    int p = arr[i].ParentId;
+                    arr[p].Size += arr[i].Size;
+                    arr[p].FileCount += arr[i].FileCount;
+                    arr[p].DirCount += arr[i].DirCount + (arr[i].IsDir ? 1 : 0);
+                }
+
+                sw.Stop();
+
+                return new ScanData
+                {
+                    RootPath = normalizedRoot,
+                    IsUnc = false,
+                    ElapsedMs = sw.ElapsedMilliseconds,
+                    Threads = 1,
+                    ErrorCount = 0,
+                    Nodes = arr,
+                    Children = children,
+                    Deleted = new bool[count]
+                };
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch
+            {
+                return null;
+            }
+            finally
+            {
+                if (chunkBuf != IntPtr.Zero) Marshal.FreeHGlobal(chunkBuf);
+                if (rec0Buf != IntPtr.Zero) Marshal.FreeHGlobal(rec0Buf);
+                NativeMethods.CloseHandle(hVol);
+            }
+        }
+
+        private static unsafe bool ApplyUsaFixup(byte* rec, int recSize, int sectorSize)
+        {
+            ushort usaOffset = *(ushort*)(rec + 4);
+            ushort usaCount = *(ushort*)(rec + 6);
+            if (usaCount < 2 || usaOffset + usaCount * 2 > recSize) return false;
+            ushort usn = *(ushort*)(rec + usaOffset);
+            for (int i = 1; i < usaCount; i++)
+            {
+                int pos = i * sectorSize - 2;
+                if (pos < 0 || pos + 2 > recSize) return false;
+                if (*(ushort*)(rec + pos) != usn) return false;
+                *(ushort*)(rec + pos) = *(ushort*)(rec + usaOffset + i * 2);
+            }
+            return true;
+        }
+
+        private static unsafe List<MftExtent> ParseRecord0Extents(byte* rec, int recSize)
+        {
+            int off = *(ushort*)(rec + 20);
+            while (off > 0 && off + 16 <= recSize)
+            {
+                uint type = *(uint*)(rec + off);
+                if (type == 0xFFFFFFFFu) break;
+                int attrLen = *(int*)(rec + off + 4);
+                if (attrLen <= 0 || off + attrLen > recSize) break;
+
+                // If Record 0 uses $ATTRIBUTE_LIST (0x20), fall back to normal scanner for safety
+                if (type == 0x20u) return null;
+
+                if (type == 0x80u && rec[off + 9] == 0 && rec[off + 8] != 0) // Unnamed non-resident $DATA
+                {
+                    int runOff = *(ushort*)(rec + off + 32);
+                    if (runOff <= 0 || runOff >= attrLen) return null;
+
+                    var list = new List<MftExtent>();
+                    byte* p = rec + off + runOff;
+                    byte* end = rec + off + attrLen;
+                    long curLcn = 0;
+
+                    while (p < end && *p != 0)
+                    {
+                        byte hdr = *p++;
+                        int lenBytes = hdr & 0x0F;
+                        int offBytes = (hdr >> 4) & 0x0F;
+                        if (lenBytes == 0 || p + lenBytes + offBytes > end) break;
+
+                        long runLen = 0;
+                        for (int i = 0; i < lenBytes; i++)
+                            runLen |= ((long)p[i]) << (i * 8);
+                        p += lenBytes;
+
+                        long runDelta = 0;
+                        for (int i = 0; i < offBytes; i++)
+                            runDelta |= ((long)p[i]) << (i * 8);
+                        if (offBytes > 0 && (p[offBytes - 1] & 0x80) != 0)
+                        {
+                            for (int i = offBytes; i < 8; i++)
+                                runDelta |= 0xFFL << (i * 8);
+                        }
+                        p += offBytes;
+
+                        curLcn += runDelta;
+                        if (offBytes > 0 && runLen > 0)
+                            list.Add(new MftExtent { Lcn = curLcn, ClusterCount = runLen });
+                    }
+                    return list;
+                }
+
+                off += attrLen;
+            }
+            return null;
+        }
+
+        private static unsafe long ExtractUnnamedDataSize(byte* rec, int recSize)
+        {
+            int off = *(ushort*)(rec + 20);
+            while (off > 0 && off + 16 <= recSize)
+            {
+                uint type = *(uint*)(rec + off);
+                if (type == 0xFFFFFFFFu) break;
+                int attrLen = *(int*)(rec + off + 4);
+                if (attrLen <= 0 || off + attrLen > recSize) break;
+
+                if (type == 0x80u && rec[off + 9] == 0)
+                {
+                    if (rec[off + 8] == 0)
+                    {
+                        if (off + 24 <= recSize)
+                            return *(uint*)(rec + off + 16);
+                    }
+                    else
+                    {
+                        if (off + 56 <= recSize && *(long*)(rec + off + 16) == 0) // LowestVCN == 0
+                        {
+                            long sz = *(long*)(rec + off + 48);
+                            return sz > 0 ? sz : 0;
+                        }
+                    }
+                }
+                off += attrLen;
+            }
+            return 0;
+        }
+
+        private static unsafe void ParseBaseRecord(byte* rec, int recSize, bool isDir, ref MftEntry entry)
+        {
+            entry.InUse = true;
+            entry.IsDir = isDir;
+            entry.ParentFrn = -1;
+            entry.NameSpace = 2; // DOS lowest priority
+
+            int off = *(ushort*)(rec + 20);
+            while (off > 0 && off + 16 <= recSize)
+            {
+                uint type = *(uint*)(rec + off);
+                if (type == 0xFFFFFFFFu) break;
+                int attrLen = *(int*)(rec + off + 4);
+                if (attrLen <= 0 || off + attrLen > recSize) break;
+
+                byte nonRes = rec[off + 8];
+                if (type == 0x10u && nonRes == 0) // $STANDARD_INFORMATION
+                {
+                    int valOff = *(ushort*)(rec + off + 20);
+                    if (off + valOff + 16 <= recSize)
+                    {
+                        long rawWrite = *(long*)(rec + off + valOff + 8);
+                        entry.LastWriteUnixMs = RawFtToUnixMs(rawWrite);
+                    }
+                }
+                else if (type == 0x30u && nonRes == 0) // $FILE_NAME
+                {
+                    int valOff = *(ushort*)(rec + off + 20);
+                    int content = off + valOff;
+                    if (content + 66 <= recSize)
+                    {
+                        byte ns = rec[content + 65];
+                        int nameLen = rec[content + 64];
+                        if (nameLen > 0 && content + 66 + nameLen * 2 <= recSize)
+                        {
+                            // Prefer Win32 (1) / Win32&DOS (3) / POSIX (0) over DOS-only (2)
+                            if (entry.Name == null || (entry.NameSpace == 2 && ns != 2))
+                            {
+                                ulong parentRef = *(ulong*)(rec + content) & 0x0000FFFFFFFFFFFFUL;
+                                entry.ParentFrn = (int)parentRef;
+                                entry.NameSpace = ns;
+                                entry.Name = new string((char*)(rec + content + 66), 0, nameLen);
+                                uint fileAttrs = *(uint*)(rec + content + 56);
+                                if ((fileAttrs & NativeMethods.FILE_ATTRIBUTE_REPARSE_POINT) != 0)
+                                    entry.IsReparse = true;
+                            }
+                        }
+                    }
+                }
+                else if (type == 0x80u && rec[off + 9] == 0 && !isDir) // Unnamed $DATA
+                {
+                    if (nonRes == 0)
+                    {
+                        if (off + 24 <= recSize)
+                            entry.Size = *(uint*)(rec + off + 16);
+                    }
+                    else
+                    {
+                        if (off + 56 <= recSize && *(long*)(rec + off + 16) == 0) // LowestVCN == 0
+                        {
+                            long sz = *(long*)(rec + off + 48);
+                            if (sz > 0) entry.Size = sz;
+                        }
+                    }
+                }
+                else if (type == 0xC0u) // $REPARSE_POINT
+                {
+                    entry.IsReparse = true;
+                }
+
+                off += attrLen;
+            }
+        }
+
+        private static long RawFtToUnixMs(long fileTime)
+        {
+            if (fileTime <= 0) return 0;
+            long ticks = fileTime + 504911232000000000L;
+            long diff = ticks - EpochTicks;
+            if (diff <= 0) return 0;
+            return diff / 10000L;
+        }
+    }
+
     internal static class ScannerEngine
     {
         private static readonly long EpochTicks = new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc).Ticks;
@@ -457,6 +1022,24 @@ namespace DiskScannerNative
             return 0L;
         }
 
+        private struct LocalDirEntry
+        {
+            public int Id;
+            public NodeRecord Rec;
+        }
+
+        private static bool IsNtfsRootDrive(string normalizedRoot)
+        {
+            if (normalizedRoot.Length != 3 || normalizedRoot[1] != ':' || normalizedRoot[2] != '\\')
+                return false;
+            try
+            {
+                var di = new DriveInfo(normalizedRoot.Substring(0, 1));
+                return di.IsReady && string.Equals(di.DriveFormat, "NTFS", StringComparison.OrdinalIgnoreCase);
+            }
+            catch { return false; }
+        }
+
         public static unsafe ScanData Scan(
             string targetPath,
             int requestedThreads,
@@ -475,11 +1058,20 @@ namespace DiskScannerNative
             if (isUnc && normalizedRoot.Length < 3)
                 throw new ArgumentException("無効な UNC パスです: " + targetPath);
 
-            uint rootAttrs = NativeMethods.GetFileAttributesW(ToExtendedPath(normalizedRoot));
+            string extRoot = ToExtendedPath(normalizedRoot);
+            uint rootAttrs = NativeMethods.GetFileAttributesW(extRoot);
             if (rootAttrs == 0xFFFFFFFF)
                 throw new DirectoryNotFoundException("パスが見つからないかアクセスできません: " + normalizedRoot);
             if ((rootAttrs & NativeMethods.FILE_ATTRIBUTE_DIRECTORY) == 0)
                 throw new ArgumentException("指定されたパスはフォルダではありません: " + normalizedRoot);
+
+            // Fast path: Direct NTFS $MFT sequential scan when elevated on NTFS drive root
+            if (!isUnc)
+            {
+                var mftResult = NtfsMftScanner.TryScanVolume(normalizedRoot, ct, onProgress);
+                if (mftResult != null)
+                    return mftResult;
+            }
 
             string storageKind = isUnc ? "NAS/UNC" : "Local";
             int threads = requestedThreads;
@@ -510,26 +1102,18 @@ namespace DiskScannerNative
             }
             if (threads > 128) threads = 128;
 
+            if (!isUnc && !IsAdministrator() && IsNtfsRootDrive(normalizedRoot))
+            {
+                storageKind += " (管理者でMFT超高速可)";
+            }
+
             long estimatedTotalBytes = TryGetDriveUsedBytesIfRoot(normalizedRoot);
 
             var sw = Stopwatch.StartNew();
             var queue = new ConcurrentQueue<DirWorkItem>();
-            var nodeLock = new object();
-            var nodes = new List<NodeRecord>(65536);
+            queue.Enqueue(new DirWorkItem { DirId = 0, FullPath = extRoot });
 
-            nodes.Add(new NodeRecord
-            {
-                ParentId = -1,
-                Name = normalizedRoot,
-                Size = 0,
-                FileCount = 0,
-                DirCount = 0,
-                LastWriteUnixMs = 0,
-                IsDir = true
-            });
-
-            queue.Enqueue(new DirWorkItem { DirId = 0, FullPath = normalizedRoot });
-
+            int nextDirId = 0;
             long pendingDirs = 1;
             long scannedFiles = 0;
             long completedDirs = 0;
@@ -537,6 +1121,14 @@ namespace DiskScannerNative
             long totalBytes = 0;
             long errorCount = 0;
             string currentPath = normalizedRoot;
+
+            var threadDirs = new List<LocalDirEntry>[threads];
+            var threadFiles = new List<NodeRecord>[threads];
+            for (int t = 0; t < threads; t++)
+            {
+                threadDirs[t] = new List<LocalDirEntry>(1024);
+                threadFiles[t] = new List<NodeRecord>(8192);
+            }
 
             var doneEvent = new ManualResetEventSlim(false);
             var workAvailable = new SemaphoreSlim(1, int.MaxValue);
@@ -549,6 +1141,12 @@ namespace DiskScannerNative
                     if (ct.IsCancellationRequested) break;
                     if (onProgress != null)
                     {
+                        string displayPath = Volatile.Read(ref currentPath);
+                        if (displayPath.StartsWith(@"\\?\UNC\", StringComparison.Ordinal))
+                            displayPath = @"\\" + displayPath.Substring(8);
+                        else if (displayPath.StartsWith(@"\\?\", StringComparison.Ordinal))
+                            displayPath = displayPath.Substring(4);
+
                         onProgress(new ScanProgress
                         {
                             ElapsedMs = sw.ElapsedMilliseconds,
@@ -558,7 +1156,7 @@ namespace DiskScannerNative
                             ScannedBytes = Interlocked.Read(ref totalBytes),
                             EstimatedTotalBytes = estimatedTotalBytes,
                             ErrorCount = Interlocked.Read(ref errorCount),
-                            CurrentPath = Volatile.Read(ref currentPath),
+                            CurrentPath = displayPath,
                             StorageKind = storageKind,
                             Threads = threads
                         });
@@ -567,6 +1165,8 @@ namespace DiskScannerNative
             });
             progressThread.IsBackground = true;
             progressThread.Start();
+
+            uint openFlags = NativeMethods.FILE_FLAG_BACKUP_SEMANTICS | NativeMethods.FILE_FLAG_SEQUENTIAL_SCAN;
 
             using (ct.Register(() =>
             {
@@ -577,13 +1177,14 @@ namespace DiskScannerNative
                 var workers = new Thread[threads];
                 for (int t = 0; t < threads; t++)
                 {
+                    int workerIdx = t;
                     workers[t] = new Thread(() =>
                     {
-                        const int BufSize = 65536; // 64 KB batch per syscall
+                        const int BufSize = 262144; // 256 KB batch per syscall
                         IntPtr rawBuf = Marshal.AllocHGlobal(BufSize);
-                        var localBatch = new List<NodeRecord>(512);
-                        var localSubDirs = new List<string>(64);
-                        var localSubDirIndices = new List<int>(64);
+                        var myDirs = threadDirs[workerIdx];
+                        var myFiles = threadFiles[workerIdx];
+                        int progressTick = 0;
 
                         try
                         {
@@ -602,23 +1203,20 @@ namespace DiskScannerNative
                                     continue;
                                 }
 
-                                Volatile.Write(ref currentPath, item.FullPath);
-
-                                localBatch.Clear();
-                                localSubDirs.Clear();
-                                localSubDirIndices.Clear();
+                                if ((++progressTick & 7) == 0)
+                                    Volatile.Write(ref currentPath, item.FullPath);
 
                                 long dirFiles = 0;
-                                long dirSubDirs = 0;
+                                int dirSubDirs = 0;
                                 long dirBytes = 0;
 
                                 IntPtr hDir = NativeMethods.CreateFileW(
-                                    ToExtendedPath(item.FullPath),
+                                    item.FullPath,
                                     NativeMethods.FILE_LIST_DIRECTORY,
                                     NativeMethods.FILE_SHARE_ALL,
                                     IntPtr.Zero,
                                     NativeMethods.OPEN_EXISTING,
-                                    NativeMethods.FILE_FLAG_BACKUP_SEMANTICS,
+                                    openFlags,
                                     IntPtr.Zero);
 
                                 if (hDir == NativeMethods.INVALID_HANDLE_VALUE)
@@ -665,7 +1263,6 @@ namespace DiskScannerNative
                                                 if (charLen > 0)
                                                 {
                                                     char* namePtr = (char*)(entry + 64);
-                                                    // Fast check for "." and ".." without allocating a string
                                                     bool isDot = (charLen == 1 && namePtr[0] == '.') ||
                                                                  (charLen == 2 && namePtr[0] == '.' && namePtr[1] == '.');
                                                     if (!isDot)
@@ -680,18 +1277,27 @@ namespace DiskScannerNative
 
                                                             if (isDir)
                                                             {
+                                                                int childDirId = Interlocked.Increment(ref nextDirId);
                                                                 dirSubDirs++;
-                                                                localSubDirIndices.Add(localBatch.Count);
-                                                                localSubDirs.Add(CombinePath(item.FullPath, name));
-                                                                localBatch.Add(new NodeRecord
+                                                                myDirs.Add(new LocalDirEntry
                                                                 {
-                                                                    ParentId = item.DirId,
-                                                                    Name = name,
-                                                                    Size = 0,
-                                                                    FileCount = 0,
-                                                                    DirCount = 0,
-                                                                    LastWriteUnixMs = mtimeMs,
-                                                                    IsDir = true
+                                                                    Id = childDirId,
+                                                                    Rec = new NodeRecord
+                                                                    {
+                                                                        ParentId = item.DirId,
+                                                                        Name = name,
+                                                                        Size = 0,
+                                                                        FileCount = 0,
+                                                                        DirCount = 0,
+                                                                        LastWriteUnixMs = mtimeMs,
+                                                                        IsDir = true
+                                                                    }
+                                                                });
+                                                                Interlocked.Increment(ref pendingDirs);
+                                                                queue.Enqueue(new DirWorkItem
+                                                                {
+                                                                    DirId = childDirId,
+                                                                    FullPath = CombinePath(item.FullPath, name)
                                                                 });
                                                             }
                                                             else
@@ -700,7 +1306,7 @@ namespace DiskScannerNative
                                                                 if (size < 0) size = 0;
                                                                 dirFiles++;
                                                                 dirBytes += size;
-                                                                localBatch.Add(new NodeRecord
+                                                                myFiles.Add(new NodeRecord
                                                                 {
                                                                     ParentId = item.DirId,
                                                                     Name = name,
@@ -728,33 +1334,11 @@ namespace DiskScannerNative
 
                                 if (ct.IsCancellationRequested) break;
 
-                                if (localBatch.Count > 0)
+                                if (dirSubDirs > 0)
                                 {
-                                    int baseId;
-                                    lock (nodeLock)
-                                    {
-                                        baseId = nodes.Count;
-                                        for (int i = 0; i < localBatch.Count; i++)
-                                            nodes.Add(localBatch[i]);
-                                    }
-
-                                    int subCount = localSubDirs.Count;
-                                    if (subCount > 0)
-                                    {
-                                        Interlocked.Add(ref pendingDirs, subCount);
-                                        Interlocked.Add(ref discoveredDirs, subCount);
-                                        for (int i = 0; i < subCount; i++)
-                                        {
-                                            queue.Enqueue(new DirWorkItem
-                                            {
-                                                DirId = baseId + localSubDirIndices[i],
-                                                FullPath = localSubDirs[i]
-                                            });
-                                        }
-                                        workAvailable.Release(subCount);
-                                    }
+                                    Interlocked.Add(ref discoveredDirs, dirSubDirs);
+                                    workAvailable.Release(dirSubDirs);
                                 }
-
                                 Interlocked.Increment(ref completedDirs);
                                 if (dirFiles > 0) Interlocked.Add(ref scannedFiles, dirFiles);
                                 if (dirBytes > 0) Interlocked.Add(ref totalBytes, dirBytes);
@@ -786,10 +1370,41 @@ namespace DiskScannerNative
 
             ct.ThrowIfCancellationRequested();
 
-            int count = nodes.Count;
-            var arr = nodes.ToArray();
-            var children = new List<int>[count];
+            // Merge lock-free per-thread results into contiguous NodeRecord[]
+            // Dirs occupy [0 .. totalDirs-1] (ParentId < Id), Files occupy [totalDirs .. total-1]
+            int totalDirs = nextDirId + 1;
+            int totalFiles = 0;
+            for (int t = 0; t < threads; t++) totalFiles += threadFiles[t].Count;
 
+            int count = totalDirs + totalFiles;
+            var arr = new NodeRecord[count];
+            arr[0] = new NodeRecord
+            {
+                ParentId = -1,
+                Name = normalizedRoot,
+                Size = 0,
+                FileCount = 0,
+                DirCount = 0,
+                LastWriteUnixMs = 0,
+                IsDir = true
+            };
+
+            for (int t = 0; t < threads; t++)
+            {
+                var dl = threadDirs[t];
+                for (int i = 0; i < dl.Count; i++)
+                    arr[dl[i].Id] = dl[i].Rec;
+            }
+
+            int fileCursor = totalDirs;
+            for (int t = 0; t < threads; t++)
+            {
+                var fl = threadFiles[t];
+                for (int i = 0; i < fl.Count; i++)
+                    arr[fileCursor++] = fl[i];
+            }
+
+            var children = new List<int>[count];
             for (int i = 1; i < count; i++)
             {
                 int p = arr[i].ParentId;
