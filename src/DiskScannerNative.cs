@@ -8,6 +8,7 @@ using System.Drawing.Text;
 using System.IO;
 using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Security.Principal;
 using System.Threading;
 using System.Windows.Forms;
 using Microsoft.VisualBasic.FileIO;
@@ -22,6 +23,14 @@ namespace DiskScannerNative
         public const uint FILE_ATTRIBUTE_DIRECTORY = 0x10;
         public const uint FILE_ATTRIBUTE_REPARSE_POINT = 0x400;
         public const uint FILE_ATTRIBUTE_READONLY = 0x1;
+        public const uint FILE_ATTRIBUTE_HIDDEN = 0x2;
+        public const uint FILE_ATTRIBUTE_SYSTEM = 0x4;
+        public const uint FILE_ATTRIBUTE_NORMAL = 0x80;
+        public const uint FO_DELETE = 0x0003;
+        public const ushort FOF_SILENT = 0x0004;
+        public const ushort FOF_NOCONFIRMATION = 0x0010;
+        public const ushort FOF_ALLOWUNDO = 0x0040;
+        public const ushort FOF_NOERRORUI = 0x0400;
         public const uint FIND_FIRST_EX_LARGE_FETCH = 0x00000002;
         public const uint FILE_LIST_DIRECTORY = 0x0001;
         public const uint FILE_SHARE_ALL = 0x07;
@@ -160,6 +169,26 @@ namespace DiskScannerNative
 
         [DllImport("user32.dll")]
         public static extern bool SetProcessDPIAware();
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        public struct SHFILEOPSTRUCTW
+        {
+            public IntPtr hwnd;
+            public uint wFunc;
+            [MarshalAs(UnmanagedType.LPWStr)]
+            public string pFrom;
+            [MarshalAs(UnmanagedType.LPWStr)]
+            public string pTo;
+            public ushort fFlags;
+            [MarshalAs(UnmanagedType.Bool)]
+            public bool fAnyOperationsAborted;
+            public IntPtr hNameMappings;
+            [MarshalAs(UnmanagedType.LPWStr)]
+            public string lpszProgressTitle;
+        }
+
+        [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+        public static extern int SHFileOperationW(ref SHFILEOPSTRUCTW lpFileOp);
 
         [DllImport("shell32.dll", CharSet = CharSet.Unicode, PreserveSig = true)]
         public static extern int SHCreateItemFromParsingName(
@@ -782,6 +811,38 @@ namespace DiskScannerNative
             };
         }
 
+        public static bool IsAdministrator()
+        {
+            try
+            {
+                using (var id = WindowsIdentity.GetCurrent())
+                {
+                    return new WindowsPrincipal(id).IsInRole(WindowsBuiltInRole.Administrator);
+                }
+            }
+            catch { return false; }
+        }
+
+        private static string DescribeWin32Error(int code)
+        {
+            switch (code)
+            {
+                case 2: return "ファイルが見つかりません (Win32: 2)";
+                case 3: return "パスが見つかりません (Win32: 3)";
+                case 5: return "アクセスが拒否されました（管理者権限が必要な場合があります / Win32: 5）";
+                case 32: return "他のアプリがこのファイルを使用中です (Win32: 32)";
+                case 33: return "別のプロセスによりロックされています (Win32: 33)";
+                case 145: return "フォルダが空ではありません（内部に使用中のファイルがあります / Win32: 145）";
+                case 206: return "パスが長すぎます (Win32: 206)";
+                default: return "Win32 エラー " + code;
+            }
+        }
+
+        private static bool IsTransientDeleteError(int code)
+        {
+            return code == 5 || code == 32 || code == 33 || code == 145;
+        }
+
         public static void DeleteTarget(string target, bool useRecycle)
         {
             bool isUnc = target.StartsWith(@"\\", StringComparison.Ordinal);
@@ -794,10 +855,51 @@ namespace DiskScannerNative
 
             if (useRecycle && !isUnc)
             {
-                if (isDir)
-                    FileSystem.DeleteDirectory(target, UIOption.OnlyErrorDialogs, RecycleOption.SendToRecycleBin);
-                else
-                    FileSystem.DeleteFile(target, UIOption.OnlyErrorDialogs, RecycleOption.SendToRecycleBin);
+                if (target.Length >= 248)
+                {
+                    throw new IOException("パスが長すぎるためごみ箱へ移動できません（「完全に削除」を使用してください）");
+                }
+
+                // Clear read-only flag on target if set, so Shell recycle doesn't fail or prompt
+                if ((attrs & (NativeMethods.FILE_ATTRIBUTE_READONLY | NativeMethods.FILE_ATTRIBUTE_SYSTEM)) != 0)
+                {
+                    NativeMethods.SetFileAttributesW(extPath, attrs & ~(NativeMethods.FILE_ATTRIBUTE_READONLY | NativeMethods.FILE_ATTRIBUTE_SYSTEM));
+                }
+
+                int lastErr = 0;
+                int[] delays = { 0, 80, 200 };
+                for (int attempt = 0; attempt < delays.Length; attempt++)
+                {
+                    if (delays[attempt] > 0) Thread.Sleep(delays[attempt]);
+
+                    var op = new NativeMethods.SHFILEOPSTRUCTW
+                    {
+                        hwnd = IntPtr.Zero,
+                        wFunc = NativeMethods.FO_DELETE,
+                        pFrom = target + "\0\0",
+                        pTo = null,
+                        fFlags = (ushort)(NativeMethods.FOF_ALLOWUNDO | NativeMethods.FOF_NOCONFIRMATION | NativeMethods.FOF_NOERRORUI | NativeMethods.FOF_SILENT),
+                        fAnyOperationsAborted = false,
+                        hNameMappings = IntPtr.Zero,
+                        lpszProgressTitle = null
+                    };
+
+                    int rc = NativeMethods.SHFileOperationW(ref op);
+                    if (rc == 0 && !op.fAnyOperationsAborted)
+                    {
+                        // Verify it's actually gone
+                        if (NativeMethods.GetFileAttributesW(extPath) == 0xFFFFFFFF)
+                            return;
+                    }
+                    lastErr = rc;
+                    if (!IsTransientDeleteError(rc)) break;
+                }
+
+                if (lastErr == 0x78 || lastErr == 0x7C || lastErr == 0x7E || lastErr == 0xB7)
+                    throw new IOException("ごみ箱へ移動できませんでした（容量上限超過、またはこのドライブでごみ箱が無効です。「完全に削除」をお試しください / Code: 0x" + lastErr.ToString("X") + "）");
+                if (lastErr != 0)
+                    throw new IOException("ごみ箱への移動に失敗: " + DescribeWin32Error(lastErr));
+                throw new IOException("ごみ箱への移動がキャンセルされたか完了しませんでした（他のアプリが使用中か権限不足の可能性があります）");
             }
             else
             {
@@ -808,28 +910,52 @@ namespace DiskScannerNative
             }
         }
 
+        private static void ClearBlockingAttributes(string extPath, uint attrs)
+        {
+            const uint blocking = NativeMethods.FILE_ATTRIBUTE_READONLY | NativeMethods.FILE_ATTRIBUTE_HIDDEN | NativeMethods.FILE_ATTRIBUTE_SYSTEM;
+            if ((attrs & blocking) != 0)
+            {
+                uint next = attrs & ~blocking;
+                if (next == 0) next = NativeMethods.FILE_ATTRIBUTE_NORMAL;
+                NativeMethods.SetFileAttributesW(extPath, next);
+            }
+        }
+
         private static void DeleteSingleFile(string extPath, uint attrs)
         {
-            if ((attrs & NativeMethods.FILE_ATTRIBUTE_READONLY) != 0)
-                NativeMethods.SetFileAttributesW(extPath, attrs & ~NativeMethods.FILE_ATTRIBUTE_READONLY);
+            ClearBlockingAttributes(extPath, attrs);
 
-            if (!NativeMethods.DeleteFileW(extPath))
+            int[] delays = { 0, 50, 150, 300 };
+            int lastCode = 0;
+            for (int attempt = 0; attempt < delays.Length; attempt++)
             {
-                int code = Marshal.GetLastWin32Error();
-                throw new IOException("ファイル削除失敗 (Win32 error " + code + ")");
+                if (delays[attempt] > 0) Thread.Sleep(delays[attempt]);
+                if (NativeMethods.DeleteFileW(extPath))
+                    return;
+
+                lastCode = Marshal.GetLastWin32Error();
+                if (lastCode == 2 || lastCode == 3) return; // Already gone
+                if (!IsTransientDeleteError(lastCode)) break;
+                ClearBlockingAttributes(extPath, NativeMethods.GetFileAttributesW(extPath));
             }
+
+            throw new IOException("ファイル削除失敗: " + DescribeWin32Error(lastCode));
         }
 
         private static void DeleteDirectoryRecursive(string dirPath)
         {
             string extDir = ToExtendedPath(dirPath);
             uint dirAttrs = NativeMethods.GetFileAttributesW(extDir);
+            if (dirAttrs == 0xFFFFFFFF) return;
+
             if ((dirAttrs & NativeMethods.FILE_ATTRIBUTE_REPARSE_POINT) != 0)
             {
+                ClearBlockingAttributes(extDir, dirAttrs);
                 if (!NativeMethods.RemoveDirectoryW(extDir))
                 {
                     int code = Marshal.GetLastWin32Error();
-                    throw new IOException("フォルダ削除失敗 (Win32 error " + code + ")");
+                    if (code != 2 && code != 3)
+                        throw new IOException("リンク削除失敗: " + DescribeWin32Error(code));
                 }
                 return;
             }
@@ -844,6 +970,7 @@ namespace DiskScannerNative
                 IntPtr.Zero,
                 NativeMethods.FIND_FIRST_EX_LARGE_FETCH);
 
+            Exception firstChildError = null;
             if (handle != NativeMethods.INVALID_HANDLE_VALUE)
             {
                 try
@@ -855,10 +982,17 @@ namespace DiskScannerNative
                         string child = CombinePath(dirPath, name);
                         uint attrs = findData.dwFileAttributes;
 
-                        if ((attrs & NativeMethods.FILE_ATTRIBUTE_DIRECTORY) != 0)
-                            DeleteDirectoryRecursive(child);
-                        else
-                            DeleteSingleFile(ToExtendedPath(child), attrs);
+                        try
+                        {
+                            if ((attrs & NativeMethods.FILE_ATTRIBUTE_DIRECTORY) != 0)
+                                DeleteDirectoryRecursive(child);
+                            else
+                                DeleteSingleFile(ToExtendedPath(child), attrs);
+                        }
+                        catch (Exception ex)
+                        {
+                            if (firstChildError == null) firstChildError = ex;
+                        }
                     } while (NativeMethods.FindNextFileW(handle, out findData));
                 }
                 finally
@@ -867,14 +1001,24 @@ namespace DiskScannerNative
                 }
             }
 
-            if ((dirAttrs & NativeMethods.FILE_ATTRIBUTE_READONLY) != 0)
-                NativeMethods.SetFileAttributesW(extDir, dirAttrs & ~NativeMethods.FILE_ATTRIBUTE_READONLY);
+            ClearBlockingAttributes(extDir, dirAttrs);
 
-            if (!NativeMethods.RemoveDirectoryW(extDir))
+            int[] delays = { 0, 60, 180, 350 };
+            int lastCode = 0;
+            for (int attempt = 0; attempt < delays.Length; attempt++)
             {
-                int code = Marshal.GetLastWin32Error();
-                throw new IOException("フォルダ削除失敗 (Win32 error " + code + ")");
+                if (delays[attempt] > 0) Thread.Sleep(delays[attempt]);
+                if (NativeMethods.RemoveDirectoryW(extDir))
+                    return;
+
+                lastCode = Marshal.GetLastWin32Error();
+                if (lastCode == 2 || lastCode == 3) return; // Already gone
+                if (!IsTransientDeleteError(lastCode)) break;
             }
+
+            if (firstChildError != null)
+                throw firstChildError;
+            throw new IOException("フォルダ削除失敗: " + DescribeWin32Error(lastCode));
         }
 
         public static string GetExt(string name, bool isDir)
@@ -1725,6 +1869,7 @@ namespace DiskScannerNative
         private Button _btnBrowse;
         private Button _btnScan;
         private Button _btnCancel;
+        private Button _btnAdmin;
         private FlowLayoutPanel _drivesPanel;
 
         // Progress & summary
@@ -1764,7 +1909,7 @@ namespace DiskScannerNative
 
         public MainForm()
         {
-            Text = "DiskScanner — 超高速ディスク・ファイルサーバー容量マップ";
+            Text = "DiskScanner — 超高速ディスク・ファイルサーバー容量マップ" + (ScannerEngine.IsAdministrator() ? " [管理者]" : "");
             Size = new Size(1340, 820);
             MinimumSize = new Size(960, 620);
             StartPosition = FormStartPosition.CenterScreen;
@@ -1863,15 +2008,25 @@ namespace DiskScannerNative
             _btnCancel.Visible = false;
             _btnCancel.Click += (s, e) => CancelScan();
 
-            topBar.Controls.AddRange(new Control[] { lblTarget, _cmbPath, _btnBrowse, _cmbThreads, _btnScan, _btnCancel });
+            _btnAdmin = MakeButton("管理者で再起動", Theme.Surface2, Theme.Warn, 108, 27);
+            _btnAdmin.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+            _btnAdmin.Visible = !ScannerEngine.IsAdministrator();
+            _btnAdmin.Click += (s, e) => RestartAsAdmin();
+
+            topBar.Controls.AddRange(new Control[] { lblTarget, _cmbPath, _btnBrowse, _cmbThreads, _btnScan, _btnCancel, _btnAdmin });
             topBar.Resize += (s, e) =>
             {
                 int right = topBar.ClientSize.Width - 10;
+                if (_btnAdmin.Visible)
+                {
+                    _btnAdmin.Location = new Point(right - _btnAdmin.Width, 9);
+                    right = _btnAdmin.Left - 6;
+                }
                 _btnCancel.Location = new Point(right - _btnCancel.Width, 9);
                 _btnScan.Location = new Point(_btnCancel.Visible ? (_btnCancel.Left - _btnScan.Width - 6) : (right - _btnScan.Width), 9);
                 _cmbThreads.Location = new Point(_btnScan.Left - _cmbThreads.Width - 8, 10);
                 _btnBrowse.Location = new Point(_cmbThreads.Left - _btnBrowse.Width - 6, 9);
-                _cmbPath.Width = Math.Max(180, _btnBrowse.Left - _cmbPath.Left - 6);
+                _cmbPath.Width = Math.Max(160, _btnBrowse.Left - _cmbPath.Left - 6);
             };
 
             // ---- Drives Strip ----
@@ -2675,8 +2830,27 @@ namespace DiskScannerNative
                     }
                 }));
             });
+            worker.SetApartmentState(ApartmentState.STA);
             worker.IsBackground = true;
             worker.Start();
+        }
+
+        private void RestartAsAdmin()
+        {
+            try
+            {
+                var psi = new ProcessStartInfo(Application.ExecutablePath)
+                {
+                    UseShellExecute = true,
+                    Verb = "runas"
+                };
+                Process.Start(psi);
+                Close();
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(this, "管理者としての再起動がキャンセルされました。\n" + ex.Message, "DiskScanner", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            }
         }
     }
 
@@ -2723,7 +2897,10 @@ namespace DiskScannerNative
 
                 Directory.CreateDirectory(Path.Combine(tmp, "sub"));
                 File.WriteAllBytes(Path.Combine(tmp, "a.txt"), new byte[1024]);
-                File.WriteAllBytes(Path.Combine(tmp, "sub", "b.mp4"), new byte[65536]);
+                string mp4 = Path.Combine(tmp, "sub", "b.mp4");
+                File.WriteAllBytes(mp4, new byte[65536]);
+                // Set ReadOnly + Hidden + System attributes to verify deletion clears blocking flags
+                File.SetAttributes(mp4, FileAttributes.ReadOnly | FileAttributes.Hidden | FileAttributes.System);
 
                 var scan = ScannerEngine.Scan(tmp, 8, CancellationToken.None, null);
                 if (scan.Nodes[0].Size != 66560 || scan.Nodes[0].FileCount != 2)
@@ -2731,15 +2908,25 @@ namespace DiskScannerNative
 
                 // Find b.mp4 and delete it
                 int mp4Id = -1;
+                int subId = -1;
                 for (int i = 1; i < scan.Nodes.Length; i++)
+                {
                     if (scan.Nodes[i].Name == "b.mp4") mp4Id = i;
-                if (mp4Id < 0) throw new Exception("b.mp4 not found");
+                    if (scan.Nodes[i].Name == "sub") subId = i;
+                }
+                if (mp4Id < 0 || subId < 0) throw new Exception("Nodes not found");
 
                 ScannerEngine.DeleteTarget(scan.GetFullPath(mp4Id), false);
                 scan.MarkSubtreeDeleted(mp4Id);
 
-                if (scan.Nodes[0].Size != 1024 || File.Exists(Path.Combine(tmp, "sub", "b.mp4")))
-                    throw new Exception("Delete verification failed");
+                if (scan.Nodes[0].Size != 1024 || File.Exists(mp4))
+                    throw new Exception("File delete verification failed");
+
+                // Verify recursive folder delete
+                ScannerEngine.DeleteTarget(scan.GetFullPath(subId), false);
+                scan.MarkSubtreeDeleted(subId);
+                if (Directory.Exists(Path.Combine(tmp, "sub")))
+                    throw new Exception("Folder delete verification failed");
 
                 return 0;
             }
