@@ -6,11 +6,17 @@ if (!(Test-Path $csc)) {
     throw "csc.exe not found at $csc"
 }
 
+$ico = Join-Path $root "assets\DiskScanner.ico"
+if (!(Test-Path $ico)) {
+    & powershell -ExecutionPolicy Bypass -File (Join-Path $root "generate_icon.ps1")
+}
+
 $src = Join-Path $root "src\DiskScannerNative.cs"
 $out = Join-Path $root "DiskScanner.exe"
 
-Write-Host "Compiling pure native Windows DiskScanner.exe (x64, optimized, unsafe NtQueryDirectoryFile)..."
+Write-Host "Compiling pure native Windows DiskScanner.exe (x64, optimized, with dedicated icon)..."
 & $csc /nologo /optimize+ /unsafe /platform:x64 /target:winexe `
+    /win32icon:$ico `
     /r:Microsoft.VisualBasic.dll `
     /r:System.Windows.Forms.dll `
     /r:System.Drawing.dll `

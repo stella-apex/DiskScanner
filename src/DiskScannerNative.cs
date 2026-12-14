@@ -13,6 +13,14 @@ using System.Threading;
 using System.Windows.Forms;
 using Microsoft.VisualBasic.FileIO;
 
+[assembly: AssemblyTitle("DiskScanner")]
+[assembly: AssemblyDescription("Ultra-fast native Windows disk & UNC file server space analyzer")]
+[assembly: AssemblyProduct("DiskScanner")]
+[assembly: AssemblyCompany("stella-apex")]
+[assembly: AssemblyCopyright("Copyright (c) 2026 stella-apex")]
+[assembly: AssemblyVersion("1.0.2.0")]
+[assembly: AssemblyFileVersion("1.0.2.0")]
+
 namespace DiskScannerNative
 {
     // =========================================================================
@@ -1916,7 +1924,8 @@ namespace DiskScannerNative
             BackColor = Theme.Bg;
             ForeColor = Theme.Text;
             Font = new Font("Yu Gothic UI", 9.2f);
-            Icon = SystemIcons.Application;
+            try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath) ?? SystemIcons.Application; }
+            catch { Icon = SystemIcons.Application; }
 
             BuildUI();
             LoadDrives();
