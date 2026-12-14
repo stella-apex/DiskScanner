@@ -18,8 +18,8 @@ using Microsoft.VisualBasic.FileIO;
 [assembly: AssemblyProduct("DiskScanner")]
 [assembly: AssemblyCompany("stella-apex")]
 [assembly: AssemblyCopyright("Copyright (c) 2026 stella-apex")]
-[assembly: AssemblyVersion("1.0.2.0")]
-[assembly: AssemblyFileVersion("1.0.2.0")]
+[assembly: AssemblyVersion("1.0.3.0")]
+[assembly: AssemblyFileVersion("1.0.3.0")]
 
 namespace DiskScannerNative
 {
@@ -2044,9 +2044,9 @@ namespace DiskScannerNative
                 Dock = DockStyle.Top,
                 Height = 56,
                 BackColor = Theme.Surface,
-                Padding = new Padding(8, 4, 8, 4),
+                Padding = new Padding(8, 5, 8, 3),
                 AutoScroll = true,
-                WrapContents = false
+                WrapContents = true
             };
 
             // ---- Progress & Summary Bar ----
@@ -2327,6 +2327,7 @@ namespace DiskScannerNative
 
             Shown += (s, e) =>
             {
+                UpdateDrivesPanelHeight();
                 int w = _split.ClientSize.Width;
                 if (w > 700)
                 {
@@ -2335,6 +2336,33 @@ namespace DiskScannerNative
                     _split.SplitterDistance = (int)(w * 0.48);
                 }
             };
+            SizeChanged += (s, e) => UpdateDrivesPanelHeight();
+        }
+
+        private void UpdateDrivesPanelHeight()
+        {
+            if (_drivesPanel == null) return;
+            int count = _drivesPanel.Controls.Count;
+            if (count == 0)
+            {
+                if (_drivesPanel.Height != 44) _drivesPanel.Height = 44;
+                return;
+            }
+            const int cardStepX = 200; // 192 + 8 margin
+            const int rowStepY = 50;   // 44 + 6 margin
+            int availW = Math.Max(cardStepX, ClientSize.Width - 16);
+            int cols = Math.Max(1, availW / cardStepX);
+            int rows = (count + cols - 1) / cols;
+            if (rows > 2)
+            {
+                // Reserve vertical scrollbar width so cards never trigger horizontal scroll
+                cols = Math.Max(1, (availW - SystemInformation.VerticalScrollBarWidth - 4) / cardStepX);
+                rows = (count + cols - 1) / cols;
+            }
+            int visibleRows = Math.Min(rows, 2);
+            int targetH = visibleRows * rowStepY + 8 + (rows > 2 ? 6 : 0);
+            if (_drivesPanel.Height != targetH)
+                _drivesPanel.Height = targetH;
         }
 
         private static Button MakeButton(string text, Color bg, Color fg, int w, int h)
@@ -2378,7 +2406,7 @@ namespace DiskScannerNative
                 {
                     Size = new Size(192, 44),
                     BackColor = Theme.Surface2,
-                    Margin = new Padding(0, 0, 8, 0),
+                    Margin = new Padding(0, 0, 8, 6),
                     Cursor = Cursors.Hand,
                     Tag = d.Name
                 };
@@ -2429,6 +2457,7 @@ namespace DiskScannerNative
 
             if (!string.IsNullOrEmpty(curText)) _cmbPath.Text = curText;
             else if (_cmbPath.Items.Count > 0) _cmbPath.SelectedIndex = 0;
+            UpdateDrivesPanelHeight();
         }
 
         private int GetRequestedThreads()
