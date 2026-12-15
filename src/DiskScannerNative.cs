@@ -18,8 +18,8 @@ using Microsoft.VisualBasic.FileIO;
 [assembly: AssemblyProduct("DiskScanner")]
 [assembly: AssemblyCompany("stella-apex")]
 [assembly: AssemblyCopyright("Copyright (c) 2026 stella-apex")]
-[assembly: AssemblyVersion("1.1.0.0")]
-[assembly: AssemblyFileVersion("1.1.0.0")]
+[assembly: AssemblyVersion("1.2.0.0")]
+[assembly: AssemblyFileVersion("1.2.0.0")]
 
 namespace DiskScannerNative
 {
@@ -43,6 +43,7 @@ namespace DiskScannerNative
         public const uint FILE_LIST_DIRECTORY = 0x0001;
         public const uint FILE_SHARE_ALL = 0x07;
         public const uint OPEN_EXISTING = 3;
+        public const uint FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000;
         public const uint FILE_FLAG_BACKUP_SEMANTICS = 0x02000000;
         public const uint FILE_FLAG_SEQUENTIAL_SCAN = 0x08000000;
         public const uint GENERIC_READ = 0x80000000;
@@ -1028,6 +1029,22 @@ namespace DiskScannerNative
             public NodeRecord Rec;
         }
 
+        private static bool IsNetworkDrivePath(string normalizedRoot)
+        {
+            if (normalizedRoot.StartsWith(@"\\", StringComparison.Ordinal))
+                return true;
+            if (normalizedRoot.Length >= 2 && normalizedRoot[1] == ':')
+            {
+                try
+                {
+                    var di = new DriveInfo(normalizedRoot.Substring(0, 1));
+                    return di.DriveType == DriveType.Network;
+                }
+                catch { }
+            }
+            return false;
+        }
+
         private static bool IsNtfsRootDrive(string normalizedRoot)
         {
             if (normalizedRoot.Length != 3 || normalizedRoot[1] != ':' || normalizedRoot[2] != '\\')
@@ -1058,6 +1075,8 @@ namespace DiskScannerNative
             if (isUnc && normalizedRoot.Length < 3)
                 throw new ArgumentException("無効な UNC パスです: " + targetPath);
 
+            bool isNetwork = IsNetworkDrivePath(normalizedRoot);
+
             string extRoot = ToExtendedPath(normalizedRoot);
             uint rootAttrs = NativeMethods.GetFileAttributesW(extRoot);
             if (rootAttrs == 0xFFFFFFFF)
@@ -1065,21 +1084,22 @@ namespace DiskScannerNative
             if ((rootAttrs & NativeMethods.FILE_ATTRIBUTE_DIRECTORY) == 0)
                 throw new ArgumentException("指定されたパスはフォルダではありません: " + normalizedRoot);
 
-            // Fast path: Direct NTFS $MFT sequential scan when elevated on NTFS drive root
-            if (!isUnc)
+            // Fast path: Direct NTFS $MFT sequential scan when elevated on local NTFS drive root
+            if (!isNetwork)
             {
                 var mftResult = NtfsMftScanner.TryScanVolume(normalizedRoot, ct, onProgress);
                 if (mftResult != null)
                     return mftResult;
             }
 
-            string storageKind = isUnc ? "NAS/UNC" : "Local";
+            string storageKind = isNetwork ? "NAS/SMB" : "Local";
             int threads = requestedThreads;
             if (threads <= 0)
             {
-                if (isUnc)
+                if (isNetwork)
                 {
-                    threads = 32;
+                    // Saturate SMB2/SMB3 credit window to hide network RTT
+                    threads = 64;
                 }
                 else
                 {
@@ -1100,9 +1120,9 @@ namespace DiskScannerNative
                     }
                 }
             }
-            if (threads > 128) threads = 128;
+            if (threads > 256) threads = 256;
 
-            if (!isUnc && !IsAdministrator() && IsNtfsRootDrive(normalizedRoot))
+            if (!isNetwork && !IsAdministrator() && IsNtfsRootDrive(normalizedRoot))
             {
                 storageKind += " (管理者でMFT超高速可)";
             }
@@ -1110,8 +1130,10 @@ namespace DiskScannerNative
             long estimatedTotalBytes = TryGetDriveUsedBytesIfRoot(normalizedRoot);
 
             var sw = Stopwatch.StartNew();
-            var queue = new ConcurrentQueue<DirWorkItem>();
-            queue.Enqueue(new DirWorkItem { DirId = 0, FullPath = extRoot });
+            // Use LIFO stack (DFS locality) so parallel threads stay within adjacent folders,
+            // significantly improving NAS/SMB and HDD metadata/inode cache hit rates.
+            var workStack = new ConcurrentStack<DirWorkItem>();
+            workStack.Push(new DirWorkItem { DirId = 0, FullPath = extRoot });
 
             int nextDirId = 0;
             long pendingDirs = 1;
@@ -1166,7 +1188,11 @@ namespace DiskScannerNative
             progressThread.IsBackground = true;
             progressThread.Start();
 
-            uint openFlags = NativeMethods.FILE_FLAG_BACKUP_SEMANTICS | NativeMethods.FILE_FLAG_SEQUENTIAL_SCAN;
+            // On SMB/NAS: 64 KB matches SMB2 native MaxTransactSize (avoids oversized buffer clamp/fallback),
+            // and FILE_FLAG_OPEN_REPARSE_POINT avoids extra server-side reparse checks on CREATE.
+            uint openFlags = NativeMethods.FILE_FLAG_BACKUP_SEMANTICS | NativeMethods.FILE_FLAG_OPEN_REPARSE_POINT;
+            if (!isNetwork) openFlags |= NativeMethods.FILE_FLAG_SEQUENTIAL_SCAN;
+            int queryBufSize = isNetwork ? 65536 : 262144;
 
             using (ct.Register(() =>
             {
@@ -1180,8 +1206,7 @@ namespace DiskScannerNative
                     int workerIdx = t;
                     workers[t] = new Thread(() =>
                     {
-                        const int BufSize = 262144; // 256 KB batch per syscall
-                        IntPtr rawBuf = Marshal.AllocHGlobal(BufSize);
+                        IntPtr rawBuf = Marshal.AllocHGlobal(queryBufSize);
                         var myDirs = threadDirs[workerIdx];
                         var myFiles = threadFiles[workerIdx];
                         int progressTick = 0;
@@ -1196,7 +1221,7 @@ namespace DiskScannerNative
                                 if (ct.IsCancellationRequested) break;
 
                                 DirWorkItem item;
-                                if (!queue.TryDequeue(out item))
+                                if (!workStack.TryPop(out item))
                                 {
                                     if (Interlocked.Read(ref pendingDirs) == 0)
                                         break;
@@ -1237,7 +1262,7 @@ namespace DiskScannerNative
                                                 IntPtr.Zero,
                                                 out ioStatus,
                                                 rawBuf,
-                                                (uint)BufSize,
+                                                (uint)queryBufSize,
                                                 1, // FileDirectoryInformation
                                                 false,
                                                 IntPtr.Zero,
@@ -1294,7 +1319,7 @@ namespace DiskScannerNative
                                                                     }
                                                                 });
                                                                 Interlocked.Increment(ref pendingDirs);
-                                                                queue.Enqueue(new DirWorkItem
+                                                                workStack.Push(new DirWorkItem
                                                                 {
                                                                     DirId = childDirId,
                                                                     FullPath = CombinePath(item.FullPath, name)
@@ -1424,7 +1449,7 @@ namespace DiskScannerNative
             return new ScanData
             {
                 RootPath = normalizedRoot,
-                IsUnc = isUnc,
+                IsUnc = isNetwork,
                 ElapsedMs = sw.ElapsedMilliseconds,
                 Threads = threads,
                 ErrorCount = errorCount,
@@ -2341,6 +2366,37 @@ namespace DiskScannerNative
     }
 
     // =========================================================================
+    // Dark-Mode Button (readable disabled state)
+    // =========================================================================
+    internal sealed class DarkButton : Button
+    {
+        public Color ActiveBg { get; set; }
+        public Color ActiveFg { get; set; }
+
+        public DarkButton()
+        {
+            FlatStyle = FlatStyle.Flat;
+            Cursor = Cursors.Hand;
+        }
+
+        protected override void OnPaint(PaintEventArgs pevent)
+        {
+            if (Enabled)
+            {
+                base.OnPaint(pevent);
+                return;
+            }
+            var g = pevent.Graphics;
+            using (var bg = new SolidBrush(Theme.Surface))
+                g.FillRectangle(bg, ClientRectangle);
+            using (var pen = new Pen(Theme.Border))
+                g.DrawRectangle(pen, 0, 0, Width - 1, Height - 1);
+            TextRenderer.DrawText(g, Text, Font, ClientRectangle, Color.FromArgb(95, 106, 128),
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine);
+        }
+    }
+
+    // =========================================================================
     // Double-Buffered ListView Helper
     // =========================================================================
     internal sealed class FastListView : ListView
@@ -2504,7 +2560,11 @@ namespace DiskScannerNative
 
         // Main workspace
         private SplitContainer _split;
-        private TabControl _tabs;
+        private int _activeTabIndex = 0;
+        private Button _btnTabTree;
+        private Button _btnTabSearch;
+        private Panel _panelTreeTab;
+        private Panel _panelSearchTab;
         private Button _btnUp;
         private TextBox _txtCurrentPath;
         private TextBox _txtFilter;
@@ -2620,7 +2680,16 @@ namespace DiskScannerNative
                 FlatStyle = FlatStyle.Flat,
                 Anchor = AnchorStyles.Top | AnchorStyles.Right
             };
-            _cmbThreads.Items.AddRange(new object[] { "スレッド: 自動 (SSD/HDD判別)", "4 スレッド (HDD推奨)", "8 スレッド", "16 スレッド", "32 スレッド (NAS推奨)", "64 スレッド (高速NAS)" });
+            _cmbThreads.Items.AddRange(new object[] {
+                "スレッド: 自動 (SSD/HDD/NAS)",
+                "4 スレッド (HDD推奨)",
+                "8 スレッド",
+                "16 スレッド",
+                "32 スレッド",
+                "64 スレッド (NAS標準)",
+                "96 スレッド (高速NAS)",
+                "128 スレッド (VPN/高遅延NAS)"
+            });
             _cmbThreads.SelectedIndex = 0;
 
             _btnScan = MakeButton("スキャン開始", Theme.Accent, Color.White, 108, 27);
@@ -2731,14 +2800,22 @@ namespace DiskScannerNative
                 SplitterWidth = 5
             };
 
-            // ---- Left Panel: Tabs ----
-            _tabs = new TabControl
-            {
-                Dock = DockStyle.Fill
-            };
+            // ---- Left Panel: Custom Dark Tabs ----
+            var tabHeader = new Panel { Dock = DockStyle.Top, Height = 32, BackColor = Theme.Surface };
+            _btnTabTree = MakeButton("フォルダ一覧", Theme.Accent, Color.White, 118, 26);
+            _btnTabTree.Location = new Point(6, 3);
+            _btnTabTree.Click += (s, e) => SwitchTab(0);
 
-            var tabTree = new TabPage("フォルダ一覧") { BackColor = Theme.Bg, ForeColor = Theme.Text };
-            var tabSearch = new TabPage("全体検索 / 大容量ファイル") { BackColor = Theme.Bg, ForeColor = Theme.Text };
+            _btnTabSearch = MakeButton("全体検索 / 大容量ファイル", Theme.Surface2, Theme.TextMuted, 178, 26);
+            _btnTabSearch.Location = new Point(130, 3);
+            _btnTabSearch.Click += (s, e) => SwitchTab(1);
+
+            tabHeader.Controls.Add(_btnTabTree);
+            tabHeader.Controls.Add(_btnTabSearch);
+
+            var tabBody = new Panel { Dock = DockStyle.Fill, BackColor = Theme.Bg };
+            _panelTreeTab = new Panel { Dock = DockStyle.Fill, BackColor = Theme.Bg, Visible = true };
+            _panelSearchTab = new Panel { Dock = DockStyle.Fill, BackColor = Theme.Bg, Visible = false };
 
             // Tree tab toolbar
             var treeTool = new Panel { Dock = DockStyle.Top, Height = 68, BackColor = Theme.Surface, Padding = new Padding(6) };
@@ -2812,8 +2889,8 @@ namespace DiskScannerNative
                     ShowContextMenu((int)_lvTree.SelectedItems[0].Tag, _lvTree.PointToScreen(e.Location));
             };
 
-            tabTree.Controls.Add(_lvTree);
-            tabTree.Controls.Add(treeTool);
+            _panelTreeTab.Controls.Add(_lvTree);
+            _panelTreeTab.Controls.Add(treeTool);
 
             // Search tab toolbar
             var searchTool = new Panel { Dock = DockStyle.Top, Height = 70, BackColor = Theme.Surface, Padding = new Padding(6) };
@@ -2860,7 +2937,7 @@ namespace DiskScannerNative
                 if (_scan != null)
                 {
                     int target = _scan.Nodes[id].IsDir ? id : Math.Max(0, _scan.Nodes[id].ParentId);
-                    _tabs.SelectedIndex = 0;
+                    SwitchTab(0);
                     NavigateTo(target);
                 }
             };
@@ -2870,12 +2947,15 @@ namespace DiskScannerNative
                     ShowContextMenu((int)_lvSearch.SelectedItems[0].Tag, _lvSearch.PointToScreen(e.Location));
             };
 
-            tabSearch.Controls.Add(_lvSearch);
-            tabSearch.Controls.Add(searchTool);
+            _panelSearchTab.Controls.Add(_lvSearch);
+            _panelSearchTab.Controls.Add(searchTool);
 
-            _tabs.TabPages.Add(tabTree);
-            _tabs.TabPages.Add(tabSearch);
-            _split.Panel1.Controls.Add(_tabs);
+            tabBody.Controls.Add(_panelTreeTab);
+            tabBody.Controls.Add(_panelSearchTab);
+
+            _split.Panel1.BackColor = Theme.Bg;
+            _split.Panel1.Controls.Add(tabBody);
+            _split.Panel1.Controls.Add(tabHeader);
 
             // ---- Right Panel: Treemap ----
             var mapHeader = new Panel { Dock = DockStyle.Top, Height = 30, BackColor = Theme.Surface, Padding = new Padding(10, 6, 10, 4) };
@@ -2920,7 +3000,7 @@ namespace DiskScannerNative
             {
                 if (_scan != null && _ctxNodeId >= 0 && _scan.Nodes[_ctxNodeId].IsDir)
                 {
-                    _tabs.SelectedIndex = 0;
+                    SwitchTab(0);
                     NavigateTo(_ctxNodeId);
                 }
             });
@@ -2980,13 +3060,30 @@ namespace DiskScannerNative
                 _drivesPanel.Height = targetH;
         }
 
+        private void SwitchTab(int idx)
+        {
+            _activeTabIndex = idx;
+            _panelTreeTab.Visible = (idx == 0);
+            _panelSearchTab.Visible = (idx == 1);
+
+            _btnTabTree.BackColor = idx == 0 ? Theme.Accent : Theme.Surface2;
+            _btnTabTree.ForeColor = idx == 0 ? Color.White : Theme.TextMuted;
+            _btnTabTree.FlatAppearance.BorderSize = idx == 0 ? 0 : 1;
+
+            _btnTabSearch.BackColor = idx == 1 ? Theme.Accent : Theme.Surface2;
+            _btnTabSearch.ForeColor = idx == 1 ? Color.White : Theme.TextMuted;
+            _btnTabSearch.FlatAppearance.BorderSize = idx == 1 ? 0 : 1;
+        }
+
         private static Button MakeButton(string text, Color bg, Color fg, int w, int h)
         {
-            var b = new Button
+            var b = new DarkButton
             {
                 Text = text,
                 BackColor = bg,
                 ForeColor = fg,
+                ActiveBg = bg,
+                ActiveFg = fg,
                 FlatStyle = FlatStyle.Flat,
                 Size = new Size(w, h),
                 Cursor = Cursors.Hand
@@ -3084,6 +3181,8 @@ namespace DiskScannerNative
                 case 3: return 16;
                 case 4: return 32;
                 case 5: return 64;
+                case 6: return 96;
+                case 7: return 128;
                 default: return 0;
             }
         }
@@ -3211,7 +3310,7 @@ namespace DiskScannerNative
             UpdateSummaryLabel();
             _lblCurrentDir.Text = "対象: " + data.RootPath;
             _txtFilter.Text = "";
-            _tabs.SelectedIndex = 0;
+            SwitchTab(0);
             NavigateTo(0);
         }
 
@@ -3467,7 +3566,7 @@ namespace DiskScannerNative
                     UseWaitCursor = false;
                     UpdateSummaryLabel();
                     NavigateTo(_currentNodeId);
-                    if (_tabs.SelectedIndex == 1) RunSearch();
+                    if (_activeTabIndex == 1) RunSearch();
                     LoadDrives();
 
                     if (errors.Count > 0)
